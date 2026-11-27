@@ -74,11 +74,14 @@ func TestXProjectsPublicationMergesAndWithdrawsConfirmedEvidence(t *testing.T) {
 			}
 			fmt.Fprintf(writer, `{"data":[{"id":%q,"created_at":%q,"text":"https://github.com/previous/widget/releases/tag/v1","entities":{"urls":[{"expanded_url":"https://github.com/example/widget/blob/main/README.md"}]}}],"meta":{"result_count":1,"next_token":%q}}`, firstID, timestamp, secondPage)
 		case "/2/tweets":
+			if request.URL.Query().Get("expansions") != "author_id,referenced_posts" {
+				t.Error("lookup must request author and post relationships")
+			}
 			if mode.Load() == 1 {
 				writer.WriteHeader(503)
 				return
 			}
-			fmt.Fprintf(writer, `{"data":[{"id":%q,"created_at":%q,"text":"https://github.com/example/widget"}],"errors":[{"type":"https://api.x.com/2/problems/resource-not-found","resource_type":"tweet","resource_id":%q}]}`, secondID, timestamp, firstID)
+			fmt.Fprintf(writer, `{"data":[{"id":%q,"author_id":"801","created_at":%q,"text":"https://github.com/example/widget"}],"errors":[{"type":"https://api.x.com/2/problems/resource-not-found","resource_type":"tweet","resource_id":%q}]}`, secondID, timestamp, firstID)
 		default:
 			t.Errorf("unexpected request to %s", request.URL.Path)
 			writer.WriteHeader(404)
@@ -130,6 +133,40 @@ func TestXProjectsPublicationMergesAndWithdrawsConfirmedEvidence(t *testing.T) {
 	before := requests.Load()
 	if _, err := service.Sync(ctx); err != ErrCooldown || requests.Load() != before {
 		t.Fatalf("collection called X during cooldown: %v", err)
+	}
+}
+
+// A lookup is authoritative only when it identifies the author. A verified
+// reply or repost is ineligible even if it still links directly to GitHub.
+func TestXProjectsLookupEligibility(t *testing.T) {
+	for _, scenario := range []struct {
+		name, author, reference string
+		valid, eligible         bool
+	}{
+		{"original", "801", "", true, true},
+		{"quote", "801", "quoted", true, true},
+		{"reply", "801", "replied_to", true, false},
+		{"repost", "801", "retweeted", true, false},
+		{"missing author", "", "", false, false},
+		{"different author", "802", "", false, false},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+				entry := map[string]any{"id": "100", "author_id": scenario.author, "created_at": "2026-11-26T00:00:00Z"}
+				if scenario.reference != "" {
+					entry["referenced_posts"] = []map[string]string{{"id": "50", "type": scenario.reference}}
+				}
+				if err := json.NewEncoder(writer).Encode(map[string]any{"data": []any{entry}}); err != nil {
+					t.Error(err)
+				}
+			}))
+			t.Cleanup(server.Close)
+			client := &TimelineClient{baseURL: server.URL, client: server.Client(), token: "fixture"}
+			entries, err := client.lookupPosts(t.Context(), map[string]string{"100": "801"})
+			if (err == nil) != scenario.valid || (err == nil && entries["100"].eligible() != scenario.eligible) {
+				t.Fatalf("unexpected lookup outcome: err=%v entries=%v", err, entries)
+			}
+		})
 	}
 }
 

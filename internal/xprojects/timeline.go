@@ -182,7 +182,13 @@ func (client *TimelineClient) lookupPosts(ctx context.Context, expected map[stri
 	posts := make(map[string]post)
 	for offset := 0; offset < len(ids); offset += 100 {
 		batch := ids[offset:min(offset+100, len(ids))]
-		query := url.Values{"ids": {strings.Join(batch, ",")}, "post.fields": {postFields}}
+		// Unlike a user's timeline, an ID lookup does not establish authorship
+		// or exclude replies and reposts. Request these relationships explicitly.
+		query := url.Values{
+			"ids":         {strings.Join(batch, ",")},
+			"post.fields": {postFields},
+			"expansions":  {"author_id,referenced_posts"},
+		}
 		var payload xResponse[[]post]
 		if err := client.get(ctx, "/2/tweets", query, &payload); err != nil {
 			return nil, err
@@ -196,10 +202,12 @@ func (client *TimelineClient) lookupPosts(ctx context.Context, expected map[stri
 			if !ok {
 				return nil, errors.New("unexpected post in X lookup")
 			}
+			if entry.AuthorID == "" {
+				return nil, errors.New("X post lookup omitted the author")
+			}
 			if err := validatePost(entry, authorID); err != nil {
 				return nil, err
 			}
-			entry.AuthorID = authorID
 			posts[entry.ID] = entry
 			delete(remaining, entry.ID)
 		}
