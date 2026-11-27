@@ -40,6 +40,12 @@ type Config struct {
 	GitHubTokens            []string
 	SyncEnabled             bool
 	LinuxDoEnabled          bool
+	XProjectsEnabled        bool
+	XProjectsAccounts       []string
+	XProjectsBearerToken    string
+	XProjectsRetentionHours int
+	XProjectsMaxPages       int
+	XProjectsCron           string
 	SyncCron                string
 	FullSyncCron            string
 	CacheTTLSeconds         int
@@ -70,6 +76,12 @@ func Load() (Config, error) {
 		GitHubTokens:            kitenv.LookupCSV("GITHUB_TOKENS"),
 		SyncEnabled:             kitenv.Bool("SYNC_ENABLED", defaultSyncEnabled),
 		LinuxDoEnabled:          kitenv.Bool("LINUXDO_COLLECTION_ENABLED", false),
+		XProjectsEnabled:        kitenv.Bool("X_PROJECTS_COLLECTION_ENABLED", false),
+		XProjectsAccounts:       kitenv.LookupCSV("X_PROJECTS_ACCOUNT_IDS"),
+		XProjectsBearerToken:    kitenv.OrDefault("X_PROJECTS_BEARER_TOKEN", ""),
+		XProjectsRetentionHours: kitenv.Int("X_PROJECTS_RETENTION_HOURS", 0),
+		XProjectsMaxPages:       kitenv.Int("X_PROJECTS_MAX_PAGES_PER_ACCOUNT", 0),
+		XProjectsCron:           kitenv.OrDefault("X_PROJECTS_SYNC_CRON", ""),
 		SyncCron:                kitenv.OrDefault("SYNC_CRON", defaultSyncCron),
 		FullSyncCron:            kitenv.OrDefault("FULL_SYNC_CRON", defaultFullSyncCron),
 		CacheTTLSeconds:         kitenv.Int("CACHE_TTL_SECONDS", defaultCacheTTLSeconds),

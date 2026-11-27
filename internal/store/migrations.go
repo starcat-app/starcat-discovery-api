@@ -289,7 +289,10 @@ func createSchema(ctx context.Context, db *sql.DB) error {
 	if err := ensureAwesomeParserSchema(ctx, db); err != nil {
 		return err
 	}
-	return ensureLinuxDoSchema(ctx, db)
+	if err := ensureLinuxDoSchema(ctx, db); err != nil {
+		return err
+	}
+	return ensureXProjectSchema(ctx, db)
 }
 
 const discoveryCatalogMembershipMigration = "2026-09-21-discovery-catalog-membership"

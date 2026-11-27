@@ -337,3 +337,18 @@ Retry-After: 5
 ### `POST /internal/sync/discovery`
 
 需要 admin API key。触发同步任务，`mode=incremental` 轻同步，`mode=full` 全量同步。
+# X Projects directory
+
+`GET /api/v1/discovery/x-projects/bulk` returns the last complete directory
+(`revision`, `generated_at`, `complete`, `total`, `accounts`, `repositories`,
+`evidence_index`). An uninitialized directory is `503`, not an empty catalog.
+`GET /api/v1/discovery/x-projects/repos/{gh_repo_id}/sources?revision={revision}`
+returns all verified sources for that repository; a superseded revision is
+`409`. Both routes require the Discovery API key and support `ETag`/`304`.
+
+`POST /internal/sync/x-projects` is administrative (Discovery admin key);
+collection is disabled by default. An optional cron is a separate opt-in.
+Do not enable either before X approval of the usage and distribution model,
+the account allowlist, retention/deletion obligations and the billed usage
+budget. Client reads do not initiate collection. Never use cookie-based
+access or retain upstream response bodies.

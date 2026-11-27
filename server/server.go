@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/robfig/cron/v3"
 	kitmetrics "github.com/starcat-app/starcat-api-kit/metrics"
 	"github.com/starcat-app/starcat-discovery-api/internal/awesome"
 	"github.com/starcat-app/starcat-discovery-api/internal/config"
@@ -25,6 +26,7 @@ import (
 	"github.com/starcat-app/starcat-discovery-api/internal/store"
 	"github.com/starcat-app/starcat-discovery-api/internal/tokenpool"
 	"github.com/starcat-app/starcat-discovery-api/internal/version"
+	"github.com/starcat-app/starcat-discovery-api/internal/xprojects"
 )
 
 const defaultPort = "5006"
@@ -36,6 +38,8 @@ type Service struct {
 	store              *store.SQLiteStore
 	scheduler          *scheduler.Scheduler
 	linuxDoScheduler   *scheduler.LinuxDoScheduler
+	xProjectsCron      *cron.Cron
+	xProjectsCancel    context.CancelFunc
 	starHistoryService *starhistory.Service
 	metrics            *kitmetrics.Collector
 
@@ -88,6 +92,13 @@ func New(cfg config.Config) (*Service, error) {
 
 	pool := tokenpool.New(cfg.GitHubTokens)
 	githubClient := github.NewClient(pool, cfg.RateLimitFloor)
+	xProjectsService, xScheduler, xCancel, err := assembleXProjects(cfg, sqliteStore, githubClient)
+	if err != nil {
+		_ = metricsCollector.Close()
+		_ = sqliteStore.Close()
+		return nil, err
+	}
+	xProjectsHandler := handler.NewXProjectsHandler(sqliteStore, xProjectsService)
 	ingestService := ingest.NewService(sqliteStore, githubClient, cfg.FeedTargetSize)
 	discoveryHandler := handler.NewDiscoveryHandler(sqliteStore)
 	bulkCache := handler.NewBulkCache(time.Duration(cfg.CacheTTLSeconds) * time.Second)
@@ -170,6 +181,9 @@ func New(cfg config.Config) (*Service, error) {
 	mux.Handle("GET /api/v1/discovery/linuxdo/bulk", apiAuth.Wrap(http.HandlerFunc(linuxDoHandler.HandlePublic)))
 	mux.Handle("GET /api/v1/discovery/linuxdo/provenance", apiAuth.Wrap(http.HandlerFunc(linuxDoHandler.HandlePublic)))
 	mux.Handle("GET /api/v1/discovery/linuxdo/repos/{gh_repo_id}/topics", apiAuth.Wrap(http.HandlerFunc(linuxDoHandler.HandlePublic)))
+	mux.Handle("GET /api/v1/discovery/x-projects/bulk", apiAuth.Wrap(http.HandlerFunc(xProjectsHandler.Catalog)))
+	mux.Handle("GET /api/v1/discovery/x-projects/repos/{gh_repo_id}/sources", apiAuth.Wrap(http.HandlerFunc(xProjectsHandler.Sources)))
+	mux.Handle("POST /internal/sync/x-projects", adminAuth.Wrap(http.HandlerFunc(xProjectsHandler.Sync)))
 	mux.Handle("POST /internal/sync/linuxdo", adminAuth.Wrap(http.HandlerFunc(linuxDoHandler.HandleSync)))
 	mux.Handle("GET /internal/discovery/linuxdo/candidates", adminAuth.Wrap(http.HandlerFunc(linuxDoHandler.HandleCandidates)))
 	mux.Handle("GET /api/v1/discovery/languages", apiAuth.Wrap(http.HandlerFunc(discoveryHandler.HandleLanguages)))
@@ -198,6 +212,9 @@ func New(cfg config.Config) (*Service, error) {
 	mux.Handle("GET /internal/discovery/awesome/sources/{source_id}/sync-runs", adminAuth.Wrap(http.HandlerFunc(awesomeAdminHandler.HandleSyncRuns)))
 
 	log.Printf("starcat-discovery-api %s endpoints ready", version.Version)
+	if xScheduler != nil {
+		xScheduler.Start()
+	}
 
 	return &Service{
 		cfg:                cfg,
@@ -205,6 +222,8 @@ func New(cfg config.Config) (*Service, error) {
 		store:              sqliteStore,
 		scheduler:          sch,
 		linuxDoScheduler:   linuxDoScheduler,
+		xProjectsCron:      xScheduler,
+		xProjectsCancel:    xCancel,
 		starHistoryService: starHistoryService,
 		metrics:            metricsCollector,
 	}, nil
@@ -226,6 +245,10 @@ func (s *Service) Close() error {
 		if s.linuxDoScheduler != nil {
 			s.linuxDoScheduler.Stop()
 		}
+		if s.xProjectsCron != nil {
+			s.xProjectsCancel()
+			<-s.xProjectsCron.Stop().Done()
+		}
 		if s.starHistoryService != nil {
 			s.starHistoryService.Close()
 		}
@@ -239,6 +262,47 @@ func (s *Service) Close() error {
 		}
 	})
 	return closeErr
+}
+
+// assembleXProjects does not create a collector without explicit authorization
+// and bounded inputs; an additional cron value opts into recurring paid calls.
+func assembleXProjects(cfg config.Config, database *store.SQLiteStore, gitHub *github.Client) (*xprojects.Service, *cron.Cron, context.CancelFunc, error) {
+	if !cfg.XProjectsEnabled {
+		if cfg.XProjectsCron != "" {
+			return nil, nil, nil, fmt.Errorf("X_PROJECTS_SYNC_CRON requires X_PROJECTS_COLLECTION_ENABLED")
+		}
+		return xprojects.NewService(database, nil), nil, nil, nil
+	}
+	if cfg.XProjectsBearerToken == "" || len(cfg.XProjectsAccounts) == 0 ||
+		cfg.XProjectsRetentionHours <= 0 || cfg.XProjectsRetentionHours > 24*365 {
+		return nil, nil, nil, fmt.Errorf("X collection requires a bearer token, allowlist and explicit retention")
+	}
+	collector, err := xprojects.NewCollector(xprojects.NewTimelineClient(cfg.XProjectsBearerToken), gitHub, cfg.XProjectsAccounts,
+		time.Duration(cfg.XProjectsRetentionHours)*time.Hour, cfg.XProjectsMaxPages)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	service := xprojects.NewService(database, collector)
+	if cfg.XProjectsCron == "" {
+		return service, nil, nil, nil
+	}
+	schedule, err := cron.ParseStandard(cfg.XProjectsCron)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("invalid X_PROJECTS_SYNC_CRON: %w", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	scheduler := cron.New(cron.WithLocation(time.UTC), cron.WithChain(cron.SkipIfStillRunning(cron.DefaultLogger)))
+	scheduler.Schedule(schedule, cron.FuncJob(func() {
+		run, stop := context.WithTimeout(ctx, xprojects.RunTimeout)
+		defer stop()
+		revision, err := service.Sync(run)
+		if err != nil {
+			log.Print("[scheduler] X project collection did not publish; previous catalog retained")
+		} else {
+			log.Printf("[scheduler] X project catalog published revision=%d", revision)
+		}
+	}))
+	return service, scheduler, cancel, nil
 }
 
 func healthzHandler(w http.ResponseWriter, _ *http.Request) {
